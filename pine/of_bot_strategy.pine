@@ -1,0 +1,66 @@
+//@version=6
+strategy("OF Bot: 4H bias + pullback entries", overlay=true,
+         initial_capital=50000, default_qty_type=strategy.fixed, default_qty_value=1,
+         commission_value=0.62, commission_type=strategy.commission.cash_per_contract,
+         slippage=1, pyramiding=0, calc_on_every_tick=false, process_orders_on_close=false)
+
+// ---- inputs ----
+htf        = input.timeframe("240", "Structure TF")
+emaLen     = input.int(21, "Entry EMA (pullback)")
+htfEmaLen  = input.int(50, "4H trend EMA")
+atrLen     = input.int(14, "ATR")
+stopAtr    = input.float(1.5, "Stop (ATR)", step=0.1)
+rr         = input.float(2.0, "Target (R)", step=0.25)
+riskUsd    = input.float(250, "Risk per trade ($)")
+maxLoss    = input.float(750, "Daily loss limit ($)")
+maxTrades  = input.int(3, "Max trades/day")
+sess       = input.session("0935-1545", "Trade window (NY)")
+flatTime   = input.session("1555-1600", "Force flat (NY)")
+
+// ---- 4H structure (no repaint: confirmed HTF bar only) ----
+[htfC, htfEma, htfEmaPrev] = request.security(syminfo.tickerid, htf,
+     [close[1], ta.ema(close, htfEmaLen)[1], ta.ema(close, htfEmaLen)[2]],
+     lookahead=barmerge.lookahead_on)
+bullBias = htfC > htfEma and htfEma > htfEmaPrev
+bearBias = htfC < htfEma and htfEma < htfEmaPrev
+
+// ---- entry logic ----
+ema   = ta.ema(close, emaLen)
+atr   = ta.atr(atrLen)
+vw    = ta.vwap(hlc3)
+inWin = not na(time(timeframe.period, sess, "America/New_York"))
+flat  = not na(time(timeframe.period, flatTime, "America/New_York"))
+
+pullLong  = low <= ema and close > ema and close > vw and close > open
+pullShort = high >= ema and close < ema and close < vw and close < open
+
+// ---- daily guardrails ----
+var float dayStartEq = strategy.equity
+var int   tradesToday = 0
+if ta.change(dayofmonth(time, "America/New_York")) != 0
+    dayStartEq := strategy.equity
+    tradesToday := 0
+dayPnl  = strategy.equity - dayStartEq
+canTrade = inWin and tradesToday < maxTrades and dayPnl > -maxLoss
+
+qtyFor(stopDist) =>
+    pv = syminfo.pointvalue
+    math.max(1, math.floor(riskUsd / (stopDist * pv)))
+
+if canTrade and strategy.position_size == 0
+    stopDist = atr * stopAtr
+    if bullBias and pullLong
+        strategy.entry("L", strategy.long, qty=qtyFor(stopDist))
+        strategy.exit("Lx", "L", stop=close - stopDist, limit=close + stopDist * rr)
+        tradesToday += 1
+    if bearBias and pullShort
+        strategy.entry("S", strategy.short, qty=qtyFor(stopDist))
+        strategy.exit("Sx", "S", stop=close + stopDist, limit=close - stopDist * rr)
+        tradesToday += 1
+
+if flat or dayPnl <= -maxLoss
+    strategy.close_all("flat")
+
+plot(ema, "EMA", color.orange)
+plot(vw, "VWAP", color.aqua)
+bgcolor(bullBias ? color.new(color.green, 92) : bearBias ? color.new(color.red, 92) : na)
